@@ -74,6 +74,26 @@ from pymatgen.core import Element, Species, Structure
 from pymatgen.io.cif import CifParser
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+# Graph schema version. Bumped when node/edge schema changes meaningfully.
+# v4.2 — adds species_vec (occupied species + __vac__ entry) for fractional
+# occupation support; enforces sum-to-1 with tolerance and per-site
+# cation/anion role-span check.
+GRAPH_SCHEMA_VERSION = "v4.2"
+
+# Sentinel symbol for the vacancy fraction of a partially occupied site.
+# Appears only in `node["species_vec"]`; never in `node["species"]` (which
+# remains occupied-species-only for back-compat with existing readers).
+VACANCY_SYMBOL = "__vac__"
+
+# Renormalise per-site total occupancy when |Σ occu − 1| <= OCCUPANCY_SUM_TOL;
+# raise otherwise (Q11). 0.02 absorbs typical CIF refinement noise.
+OCCUPANCY_SUM_TOL = 0.02
+
+# Tie tolerance for dominant-species selection (Q10): two species are
+# considered exactly tied if |Δ occu| <= OCCUPANCY_TIE_TOL, in which case
+# alphabetical-symbol order breaks the tie deterministically.
+OCCUPANCY_TIE_TOL = 1e-6
+
 COMMON_FALLBACK_ANIONS = {"O", "F", "S", "Se", "Cl", "Br"}
 ROMAN_CN = {
     1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI",
@@ -118,7 +138,31 @@ ALLEN_ELECTRONEGATIVITY: Dict[str, float] = {
 # Site species helpers
 # ---------------------------------------------------------------------------
 
-def _get_site_species_info(site) -> List[Dict[str, Any]]:
+def _normalize_site_occupancies(
+    species_info: List[Dict[str, Any]], site_idx: int
+) -> List[Dict[str, Any]]:
+    """Validate and lightly normalise per-site occupancies (Q11).
+
+    Returns species_info with occupancies adjusted to absorb refinement noise:
+      - Σ occu within (1 - tol, 1 + tol]: renormalise to sum exactly 1.0.
+      - Σ occu < 1 - tol: leave as-is (partial occupation, implicit vacancy).
+      - Σ occu > 1 + tol: raise — physically impossible.
+    """
+    total = sum(sp["occupancy"] for sp in species_info)
+    if total > 1.0 + OCCUPANCY_SUM_TOL:
+        raise ValueError(
+            f"Site {site_idx}: sum of occupancies {total:.4f} exceeds 1 by more "
+            f"than tolerance {OCCUPANCY_SUM_TOL}; "
+            f"species={[(sp['symbol'], sp['occupancy']) for sp in species_info]}"
+        )
+    if 1.0 - OCCUPANCY_SUM_TOL < total <= 1.0 + OCCUPANCY_SUM_TOL and abs(total - 1.0) > 1e-12:
+        scale = 1.0 / total
+        for sp in species_info:
+            sp["occupancy"] = sp["occupancy"] * scale
+    return species_info
+
+
+def _get_site_species_info(site, site_idx: int = -1) -> List[Dict[str, Any]]:
     if getattr(site, "is_ordered", True):
         specie = site.specie
         oxi = getattr(specie, "oxi_state", None)
@@ -137,11 +181,40 @@ def _get_site_species_info(site) -> List[Dict[str, Any]]:
             "oxi_state": float(oxi) if oxi is not None else 0.0,
             "has_explicit_oxi": oxi is not None,
         })
-    return result
+    return _normalize_site_occupancies(result, site_idx)
+
+
+def _vacancy_fraction(species_info: List[Dict[str, Any]]) -> float:
+    occupied = sum(sp["occupancy"] for sp in species_info)
+    return max(0.0, 1.0 - occupied)
 
 
 def _dominant_symbol(species_info: List[Dict[str, Any]]) -> str:
-    return max(species_info, key=lambda s: s["occupancy"])["symbol"]
+    """Highest-occupancy symbol with alphabetical tie-break (Q10).
+
+    Deterministic so that graph caches hash consistently across runs even
+    when two species share the same occupancy within OCCUPANCY_TIE_TOL.
+    """
+    if not species_info:
+        return VACANCY_SYMBOL
+    max_occ = max(sp["occupancy"] for sp in species_info)
+    tied = [sp["symbol"] for sp in species_info
+            if abs(sp["occupancy"] - max_occ) <= OCCUPANCY_TIE_TOL]
+    return min(tied)
+
+
+def _build_species_vec(species_info: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Canonical full-distribution species vector (Q1).
+
+    Includes a __vac__ entry when Σ occupied < 1.  Downstream cost functions
+    consume this as the authoritative per-node species distribution.
+    """
+    vec = [{"symbol": sp["symbol"], "occupancy": float(sp["occupancy"])}
+           for sp in species_info]
+    vac = _vacancy_fraction(species_info)
+    if vac > 1e-9:
+        vec.append({"symbol": VACANCY_SYMBOL, "occupancy": float(vac)})
+    return vec
 
 
 def _weighted_avg(species_info: List[Dict[str, Any]], value_fn) -> Optional[float]:
@@ -383,6 +456,51 @@ def _site_shannon_radius_angstrom(
 # Oxidation state guessing
 # ---------------------------------------------------------------------------
 
+def _run_with_timeout(func, timeout: int = 30):
+    """Run ``func()`` with a wall-clock timeout.
+
+    Returns ``(result, True)`` on success, ``(None, False)`` on timeout. Used to
+    bound pathological pymatgen oxidation-state enumeration that can otherwise
+    run for hours on large many-element compositions. Non-timeout exceptions
+    propagate to the caller. POSIX uses SIGALRM (exact); other platforms use a
+    daemon thread (the worker keeps running in the background after timeout, but
+    the main thread is unblocked).
+    """
+    if hasattr(signal, "SIGALRM"):
+        class _Timeout(Exception):
+            pass
+
+        def _handle_alarm(signum, frame):
+            raise _Timeout()
+
+        old_handler = signal.signal(signal.SIGALRM, _handle_alarm)
+        signal.alarm(timeout)
+        try:
+            return func(), True
+        except _Timeout:
+            return None, False
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old_handler)
+    else:
+        result: list = [None]
+        done: list = [False]
+
+        def _worker():
+            try:
+                result[0] = func()
+                done[0] = True
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        if t.is_alive() or not done[0]:
+            return None, False
+        return result[0], True
+
+
 def _oxi_guess_all_with_timeout(structure, timeout: int = 30):
     """Run oxi_state_guesses(all_oxi_states=True) with a wall-clock timeout.
 
@@ -406,6 +524,10 @@ def _oxi_guess_all_with_timeout(structure, timeout: int = 30):
             guesses = structure.composition.oxi_state_guesses(all_oxi_states=True)
             return guesses, "composition_guess_all_oxi"
         except _Timeout:
+            return [], "unavailable_default_0"
+        except ValueError:
+            # Fractional (doped / sub-stoichiometric) compositions can't be
+            # charge-balance analysed ("requires integer values").
             return [], "unavailable_default_0"
         finally:
             signal.alarm(0)
@@ -443,7 +565,21 @@ def _guess_site_oxidation_states(
             oxi_states.append(avg if avg is not None else 0.0)
         return oxi_states, "site_explicit"
 
-    guesses = structure.composition.oxi_state_guesses(max_sites=-1)
+    try:
+        # 30s wall-clock cap: the max_sites=-1 enumeration explodes
+        # combinatorially on some large many-element compositions and can run
+        # for hours. On timeout, fall through to the all-oxi path (also capped)
+        # and ultimately the neutral / common-anion fallback.
+        guesses, ok = _run_with_timeout(
+            lambda: structure.composition.oxi_state_guesses(max_sites=-1), timeout=30)
+        if not ok:
+            guesses = []
+    except ValueError:
+        # Fractional (doped / sub-stoichiometric) compositions raise
+        # "Charge balance analysis requires integer values in Composition!".
+        # Fall through to the all-oxi-state path (and ultimately the
+        # neutral / common-anion fallback) instead of failing the build.
+        guesses = []
     oxi_source = "composition_guess"
     if not guesses:
         guesses, oxi_source = _oxi_guess_all_with_timeout(structure, timeout=30)
@@ -470,6 +606,25 @@ def _determine_ion_roles(
     oxidation_states: List[float],
     oxidation_state_source: str,
 ) -> Tuple[List[str], bool, str]:
+    # Q2: per-site role-span check.  Mixed cation+anion species on the same
+    # crystallographic site has no well-defined categorical role.  Q2(a)
+    # keeps the role categorical (weighted-average) and raises if the
+    # individual species span sign — this case is physically vanishingly
+    # rare in our target materials, so a hard error is preferable to silent
+    # misrole.  Only enforce when oxidation states are reliable.
+    if oxidation_state_source != "unavailable_default_0":
+        for idx, sp_info in enumerate(species_infos):
+            signs = {("+" if sp["oxi_state"] > 0
+                      else ("-" if sp["oxi_state"] < 0 else "0"))
+                     for sp in sp_info
+                     if sp["occupancy"] > 1e-9}
+            if "+" in signs and "-" in signs:
+                raise ValueError(
+                    f"Site {idx}: occupied species span cation+anion oxidation "
+                    f"states; categorical role is ill-defined. "
+                    f"species={[(sp['symbol'], sp['occupancy'], sp['oxi_state']) for sp in sp_info]}"
+                )
+
     if oxidation_state_source != "unavailable_default_0":
         roles = [
             "cation" if o > 0 else ("anion" if o < 0 else "neutral")
@@ -530,7 +685,20 @@ def _canonical_edge(
 ) -> Tuple[int, int, Tuple[int, int, int]]:
     if i < j:
         return i, j, offset
-    return j, i, tuple(-x for x in offset)
+    if i > j:
+        return j, i, tuple(-x for x in offset)
+    # Self-image edge (i == j): the contact to the +offset image and to the
+    # -offset image are the two ends of the SAME undirected periodic edge, so
+    # dedupe them by forcing a canonical offset sign (first non-zero component
+    # positive). Without this the +off/-off pair would be counted as two edges,
+    # doubling CN/ECN for monatomic cells.
+    off = tuple(int(x) for x in offset)
+    for c in off:
+        if c > 0:
+            return i, j, off
+        if c < 0:
+            return i, j, tuple(-x for x in off)
+    return i, j, off  # all-zero offset = true self-loop (not emitted as an edge)
 
 
 # ---------------------------------------------------------------------------
@@ -746,6 +914,7 @@ def build_crystal_graph_from_cif(
     same_role_max_bond_ratio: float = 1.15,
     same_role_strong_voronoi_threshold: float = 0.08,
     opposite_role_max_bond_ratio: float = 1.2,
+    dihedral_neighbors_per_side: int = 3,
 ) -> Dict[str, Any]:
     """
     Build a JSON-serializable crystal graph from a CIF file (v4).
@@ -871,7 +1040,7 @@ def build_crystal_graph_from_cif(
     lattice   = structure.lattice
     n_nodes   = len(structure)
 
-    species_infos = [_get_site_species_info(site) for site in structure]
+    species_infos = [_get_site_species_info(site, idx) for idx, site in enumerate(structure)]
     oxidation_states, oxidation_state_source = _guess_site_oxidation_states(
         structure, species_infos
     )
@@ -902,6 +1071,7 @@ def build_crystal_graph_from_cif(
         chi_allen_by_node.append(chi_a)
         initial_radii.append(radius)
 
+        vac_frac = _vacancy_fraction(sp_info)
         nodes.append({
             "id": idx,
             "element": dominant_sym,
@@ -909,7 +1079,12 @@ def build_crystal_graph_from_cif(
                 {k: v for k, v in sp.items() if k != "has_explicit_oxi"}
                 for sp in sp_info
             ],
-            "is_disordered": len(sp_info) > 1,
+            # Authoritative full-distribution species vector (Q1).  Same
+            # entries as "species" plus a __vac__ entry when total occupancy
+            # is below 1.  Downstream cost functions read this.
+            "species_vec": _build_species_vec(sp_info),
+            "vacancy_fraction": float(vac_frac),
+            "is_disordered": len(sp_info) > 1 or vac_frac > 1e-9,
             "occupancy_variance_flag": len({sp["symbol"] for sp in sp_info}) > 1,
             "oxidation_state": oxi,
             "ion_role": ion_roles[idx],
@@ -940,11 +1115,15 @@ def build_crystal_graph_from_cif(
     per_center_filt: Dict[int, List[Tuple[int, Tuple[int, int, int], np.ndarray, float]]] = {
         i: [] for i in range(n_nodes)
     }
+    # Periodic self-images (i == j, non-zero offset), kept aside as a FALLBACK:
+    # only injected as edge candidates for atoms that would otherwise have no
+    # neighbours at all (e.g. monatomic primitive cells like elemental Cs/Nb).
+    per_center_self: Dict[int, List[Tuple[int, Tuple[int, int, int], np.ndarray, float]]] = {
+        i: [] for i in range(n_nodes)
+    }
 
     for ci, pi, ov, d in zip(center_indices, point_indices, offset_vectors, distances):
         i, j = int(ci), int(pi)
-        if i == j:
-            continue
         offset: Tuple[int, int, int] = (int(ov[0]), int(ov[1]), int(ov[2]))
         frac_vec = (
             structure[j].frac_coords
@@ -952,6 +1131,13 @@ def build_crystal_graph_from_cif(
             - structure[i].frac_coords
         )
         cart_vec = np.asarray(lattice.get_cartesian_coords(frac_vec), dtype=float)
+        if i == j:
+            # Periodic self-image. Not a normal edge candidate (the graph is built
+            # between distinct atoms); retained only for the no-neighbour fallback.
+            # Skip the true self (offset 0).
+            if offset != (0, 0, 0):
+                per_center_self[i].append((j, offset, cart_vec, float(d)))
+            continue
         per_center_all[i].append((j, offset, cart_vec))
 
         # Role-based pre-filter (legacy mode only).  Default v4.1+ behaviour
@@ -967,6 +1153,21 @@ def build_crystal_graph_from_cif(
             ):
                 continue
         per_center_filt[i].append((j, offset, cart_vec, float(d)))
+
+    # ------------------------------------------------------------------
+    # No-neighbour fallback: an atom with no distinct-atom neighbours (e.g. a
+    # monatomic primitive cell, or an isolated site) is reconnected to its
+    # periodic self-images so its bonding/geometry isn't empty. The self-images
+    # flow through the same Voronoi + edge-selection path; _canonical_edge dedupes
+    # the +off/-off pair into one undirected self-edge, and the adjacency/ECoN
+    # passes (which append both endpoints) then count it as the two coordination
+    # bonds it represents. All self-images are injected (not deduped here) so the
+    # Voronoi tessellation sees the full surrounding shell.
+    for i in range(n_nodes):
+        if not per_center_all[i] and per_center_self[i]:
+            for j, offset, cart_vec, d in per_center_self[i]:
+                per_center_all[i].append((j, offset, cart_vec))
+                per_center_filt[i].append((j, offset, cart_vec, d))
 
     # ------------------------------------------------------------------
     # Self-consistent radical Voronoi: 2-pass scheme
@@ -1272,6 +1473,19 @@ def build_crystal_graph_from_cif(
         adjacency[src].append((eid, tgt,  cart_vec))
         adjacency[tgt].append((eid, src, -cart_vec))
 
+    # Invariant: every atom must have at least one bonding edge (the self-image
+    # fallback above guarantees this for monatomic/isolated cells). A remaining
+    # isolated atom means a degenerate/broken structure — raise so the caller
+    # (generate_CGv4_DB) logs it to failed.txt rather than emitting a graph with a
+    # geometry-free node.
+    isolated = [i for i in range(n_nodes) if not adjacency[i]]
+    if isolated:
+        raise ValueError(
+            f"{cif_path}: {len(isolated)} atom(s) have no bonding edges "
+            f"(node ids {isolated[:10]}{'...' if len(isolated) > 10 else ''}). "
+            "Every atom must have at least one neighbour."
+        )
+
     # ------------------------------------------------------------------
     # ECoN pass — compute per-node bond-length weights, store on edges
     # ------------------------------------------------------------------
@@ -1530,8 +1744,98 @@ def build_crystal_graph_from_cif(
         sg_symbol = ""
         sg_number  = ""
 
+    # ------------------------------------------------------------------
+    # Bond-angle triplets (3-body). For each atom (center), the angle between
+    # every pair of its incident bonding edges, stored as cos(theta). Reuses each
+    # edge's cart_vec (source->target); the outward vector from the center is
+    # +cart_vec at the source and -cart_vec at the target. Raw cosines are stored
+    # (no basis baked in) so the consumer expands them in an RBF(cos) basis and
+    # aggregates onto the two participating edges — angles encoded on the existing
+    # bonding edges, no separate line graph. All pairs are emitted; a future cap
+    # can limit pairs per center (e.g. nearest-k bonds).
+    # ------------------------------------------------------------------
+    # incident[atom] = [(edge_id, neighbor_atom, outward_vec), ...]
+    incident: Dict[int, List[Tuple[int, int, np.ndarray]]] = {i: [] for i in range(n_nodes)}
+    for e in edges:
+        v = np.asarray(e["cart_vec"], dtype=float)
+        incident[e["source"]].append((e["id"], e["target"], v))
+        incident[e["target"]].append((e["id"], e["source"], -v))
+
+    angle_triplets: List[Dict[str, Any]] = []
+    for center, items in incident.items():
+        for a in range(len(items)):
+            eid_a, _ia, va = items[a]
+            na = float(np.linalg.norm(va))
+            if na < 1e-9:
+                continue
+            for b in range(a + 1, len(items)):
+                eid_b, _ib, vb = items[b]
+                nb = float(np.linalg.norm(vb))
+                if nb < 1e-9:
+                    continue
+                cos_t = float(np.dot(va, vb) / (na * nb))
+                cos_t = max(-1.0, min(1.0, cos_t))
+                angle_triplets.append({
+                    "center": int(center),
+                    "edge_a": int(eid_a),
+                    "edge_b": int(eid_b),
+                    "cos_angle": round(cos_t, 6),
+                })
+
+    # ------------------------------------------------------------------
+    # Dihedral (torsion) angles — 4-body, i-j-k-l around a central bond j-k. Stored
+    # but not yet consumed by the model (kept here so the 4-body experiment costs
+    # only a flag later, not a second rebuild). cos(dihedral) is the angle between
+    # the (i,j,k) and (j,k,l) planes. To bound graph size (#dihedrals ~ deg(j)*deg(k)
+    # per bond), only the `dihedral_neighbors_per_side` nearest side-bonds at each
+    # end are used (0 = all). Reuses `incident` (atom -> [(edge_id, outward vec)]).
+    # ------------------------------------------------------------------
+    def _nearest(items, drop_eid, k):
+        # Sibling side-bonds, excluding only the central bond itself. Degenerate
+        # torsions (a side bond collinear with the central bond — i.e. returning to
+        # the central partner's image) are caught geometrically below by the
+        # cross-product-norm guard, which is image-aware. Filtering by node-id here
+        # instead would wrongly drop every torsion in a monatomic cell (where all
+        # neighbours are the same node at different periodic images) and also drop
+        # genuine torsions between same-element atoms at distinct positions.
+        # Nearest-first by bond length.
+        sib = [(eid, nid, v) for eid, nid, v in items if eid != drop_eid]
+        sib.sort(key=lambda ev: float(np.linalg.norm(ev[2])))
+        return sib[:k] if k and k > 0 else sib
+
+    dihedrals: List[Dict[str, Any]] = []
+    for e_c in edges:
+        j, k, ecid = e_c["source"], e_c["target"], e_c["id"]
+        b2 = np.asarray(e_c["cart_vec"], dtype=float)   # j -> k
+        if float(np.linalg.norm(b2)) < 1e-9:
+            continue
+        side_j = _nearest(incident[j], ecid, dihedral_neighbors_per_side)  # j -> i
+        side_k = _nearest(incident[k], ecid, dihedral_neighbors_per_side)  # k -> l
+        for eid_i, _inode, vi in side_j:
+            b1 = -vi                                     # i -> j
+            n1 = np.cross(b1, b2)
+            nn1 = float(np.linalg.norm(n1))
+            if nn1 < 1e-9:                               # i collinear with j-k -> skip
+                continue
+            for eid_l, _lnode, vl in side_k:
+                if eid_l == eid_i:                       # same physical bond -> collapsed
+                    continue
+                n2 = np.cross(b2, vl)                    # b3 = k -> l = vl
+                nn2 = float(np.linalg.norm(n2))
+                if nn2 < 1e-9:
+                    continue
+                cos_d = float(np.dot(n1, n2) / (nn1 * nn2))
+                cos_d = max(-1.0, min(1.0, cos_d))
+                dihedrals.append({
+                    "central_edge": int(ecid),
+                    "edge_i": int(eid_i),
+                    "edge_l": int(eid_l),
+                    "cos_dihedral": round(cos_d, 6),
+                })
+
     return {
         "metadata": {
+            "graph_schema_version": GRAPH_SCHEMA_VERSION,
             "cif_path": str(cif_path),
             "formula": structure.composition.reduced_formula,
             "spacegroup_symbol": sg_symbol,
@@ -1558,10 +1862,14 @@ def build_crystal_graph_from_cif(
             "lattice_matrix": [[float(x) for x in row] for row in lattice.matrix],
             "non_shannon_crystal_radius_nodes": non_shannon_nodes,
             "num_polyhedral_edges": len(polyhedral_edges),
+            "num_angle_triplets": len(angle_triplets),
+            "num_dihedrals": len(dihedrals),
         },
         "nodes": nodes,
         "edges": edges,
         "polyhedral_edges": polyhedral_edges,
+        "angle_triplets": angle_triplets,
+        "dihedrals": dihedrals,
     }
 
 

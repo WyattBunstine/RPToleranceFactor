@@ -1,2 +1,4 @@
 /data/
 /tess/
+__pycache__/
+*.pyc
