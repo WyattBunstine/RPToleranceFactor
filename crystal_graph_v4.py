@@ -915,6 +915,7 @@ def build_crystal_graph_from_cif(
     same_role_strong_voronoi_threshold: float = 0.08,
     opposite_role_max_bond_ratio: float = 1.2,
     dihedral_neighbors_per_side: int = 3,
+    compute_spacegroup: bool = True,
 ) -> Dict[str, Any]:
     """
     Build a JSON-serializable crystal graph from a CIF file (v4).
@@ -1036,7 +1037,11 @@ def build_crystal_graph_from_cif(
     mode: "corner" (1 shared), "edge" (2), "face" (3), "multi_N" (N>3)
     Replaces the separate triplets and polyhedral_connections lists from v3.
     """
-    structure = _load_unit_cell_structure_from_cif(cif_path)
+    # Accept either a CIF path (str/os.PathLike) or an already-built pymatgen
+    # Structure (e.g. an in-memory MPtrj trajectory frame). Passing a Structure
+    # skips the CIF round-trip — see build_crystal_graph_from_structure below.
+    structure = (cif_path if isinstance(cif_path, Structure)
+                 else _load_unit_cell_structure_from_cif(cif_path))
     lattice   = structure.lattice
     n_nodes   = len(structure)
 
@@ -1736,11 +1741,20 @@ def build_crystal_graph_from_cif(
         node["shannon_radius_angstrom"] = shannon_r
         node["shannon_radius_source"]   = shannon_src
 
-    try:
-        sga = SpacegroupAnalyzer(structure)
-        sg_symbol = sga.get_space_group_symbol()
-        sg_number  = sga.get_space_group_number()
-    except Exception:
+    # Spacegroup is metadata-only (nothing downstream of the graph needs it).
+    # Skippable because spglib is the wrong tool for off-equilibrium structures
+    # (e.g. MPtrj relaxation frames): it floods stderr with retry warnings
+    # ("ssm_get_exact_positions failed") and can spin for a very long time inside
+    # C code that Python cannot interrupt — wedging worker processes in bulk builds.
+    if compute_spacegroup:
+        try:
+            sga = SpacegroupAnalyzer(structure)
+            sg_symbol = sga.get_space_group_symbol()
+            sg_number  = sga.get_space_group_number()
+        except Exception:
+            sg_symbol = ""
+            sg_number  = ""
+    else:
         sg_symbol = ""
         sg_number  = ""
 
@@ -1871,6 +1885,19 @@ def build_crystal_graph_from_cif(
         "angle_triplets": angle_triplets,
         "dihedrals": dihedrals,
     }
+
+
+def build_crystal_graph_from_structure(structure: Structure, **kwargs) -> Dict[str, Any]:
+    """Build a v4 crystal graph from an in-memory pymatgen ``Structure``.
+
+    Identical to :func:`build_crystal_graph_from_cif` but skips the CIF round
+    trip — for callers that already hold structures (e.g. streaming MPtrj
+    trajectory frames out of the bulk JSON). All keyword tuning parameters are
+    forwarded unchanged. The structure is used as-is (no symmetry/primitive
+    standardization), matching the CIF loader's ``primitive=False,
+    symmetrized=False`` parse, so off-equilibrium frames are handled correctly.
+    """
+    return build_crystal_graph_from_cif(structure, **kwargs)
 
 
 def main() -> None:
