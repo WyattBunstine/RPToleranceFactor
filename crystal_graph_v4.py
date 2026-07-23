@@ -74,11 +74,19 @@ from pymatgen.core import Element, Species, Structure
 from pymatgen.io.cif import CifParser
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from crystal_field_aom import site_cf_features, site_valence_subshells
+
 # Graph schema version. Bumped when node/edge schema changes meaningfully.
 # v4.2 — adds species_vec (occupied species + __vac__ entry) for fractional
 # occupation support; enforces sum-to-1 with tolerance and per-site
 # cation/anion role-span check.
-GRAPH_SCHEMA_VERSION = "v4.2"
+# v4.3 — per-node electronic-structure features baked at build time (ALL
+# features live in the builder from here on): "valence" [n_s,n_p,n_d,n_f]
+# occupancy-weighted subshell counts, and the AOM crystal-field block
+# "cf_levels"[5] / "cf_occ"[5] / "cf_frontier_gap" / "cf_unpaired"
+# (rotation-invariant sorted d-levels from ECoN-weighted bonding edges,
+# HS/LS by energy minimization — see crystal_field_aom.py).
+GRAPH_SCHEMA_VERSION = "v4.3"
 
 # Sentinel symbol for the vacancy fraction of a partially occupied site.
 # Appears only in `node["species_vec"]`; never in `node["species"]` (which
@@ -1725,6 +1733,20 @@ def build_crystal_graph_from_cif(
                 break
         nearest_neighbors.append(nn_list)
 
+    # Per-node incident-edge gather for the crystal-field pass: bond vector
+    # pointing AWAY from the node, ECoN weight from the node's own perspective,
+    # ligand element + electronegativity from the neighbor node.
+    cf_neighbors: List[List[Dict[str, Any]]] = [[] for _ in range(n_nodes)]
+    for edge in edges:
+        src, tgt = edge["source"], edge["target"]
+        vec = np.asarray(edge["cart_vec"], dtype=float)
+        cf_neighbors[src].append({
+            "vec": vec, "weight": float(edge["ecn_weight_source"]),
+            "ligand": nodes[tgt]["element"], "chi": nodes[tgt]["chi_pauling"]})
+        cf_neighbors[tgt].append({
+            "vec": -vec, "weight": float(edge["ecn_weight_target"]),
+            "ligand": nodes[src]["element"], "chi": nodes[src]["chi_pauling"]})
+
     for idx, node in enumerate(nodes):
         cn = node_edge_counts[idx]
         node["coordination_number"] = cn
@@ -1740,6 +1762,16 @@ def build_crystal_graph_from_cif(
         )
         node["shannon_radius_angstrom"] = shannon_r
         node["shannon_radius_source"]   = shannon_src
+
+        # v4.3 baked electronic-structure features (see crystal_field_aom).
+        # Species entries carry explicit oxi_state only for oxidation-decorated
+        # inputs; the guessed per-site value (node["oxidation_state"]) is the
+        # fallback for each species on the site.
+        node["valence"] = site_valence_subshells(
+            node["species"], default_oxidation=node["oxidation_state"])
+        node.update(site_cf_features(
+            node["species"], cf_neighbors[idx],
+            default_oxidation=node["oxidation_state"]))
 
     # Spacegroup is metadata-only (nothing downstream of the graph needs it).
     # Skippable because spglib is the wrong tool for off-equilibrium structures
