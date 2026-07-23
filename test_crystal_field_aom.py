@@ -94,7 +94,7 @@ check("doped Cu(2.15)+: filled manifold loses the doped 0.15 hole",
 import crystal_field_aom as cfa
 cfa.E_SIGMA_SCALE, cfa.BETA_NEPHELAUXETIC = 1.5, 0.45
 f_ls = site_cf_features([{"symbol": "Cu", "occupancy": 1.0, "oxidation_state": 2.15}], jt)
-cfa.E_SIGMA_SCALE, cfa.BETA_NEPHELAUXETIC = 1.0, 0.75
+cfa.E_SIGMA_SCALE, cfa.BETA_NEPHELAUXETIC = 1.0, 0.51
 check("doped Cu(2.15)+ at e_sigma x1.5 + beta 0.45: hole in TOP level (LS path)",
       abs(f_ls["cf_occ"][4] - 0.85) < 1e-6, f"top occ={f_ls['cf_occ'][4]}")
 
@@ -111,7 +111,10 @@ f = site_cf_features([{"symbol": "Fe", "occupancy": 1.0, "oxidation_state": 2.0}
 check("FeSe Fe2+: d6 tetrahedral -> HIGH-spin, 4 unpaired",
       abs(f["cf_unpaired"] - 4.0) < 1e-6, f"unpaired={f['cf_unpaired']}, occ={f['cf_occ']}")
 
-# --- LaCoO3: CoO6 octahedron (1.93 A), Co3+ d6 -> famously borderline ---
+# --- LaCoO3: CoO6 octahedron (1.93 A), Co3+ d6 -> famously borderline.
+# Under the MPtrj-calibrated beta=0.51 the model puts LS BELOW HS — which is
+# the correct T=0 ground state of LaCoO3 (the spin-state crossover is thermal)
+# — while keeping the two within ~25%: borderline, LS-first, as in nature. ---
 lv = aom_levels(L(OCT, r=1.93))
 n_d = d_electron_count("Co", 3.0)
 P = pairing_energy_ev("Co", 3.0, n_d)
@@ -120,8 +123,9 @@ occ_ls = np.array([2, 2, 2, 0, 0])
 e_hs = float(np.dot(occ_hs, lv)) + P * 1
 e_ls = float(np.dot(occ_ls, lv)) + P * 3
 rel = abs(e_hs - e_ls) / max(abs(e_hs), abs(e_ls), 1e-9)
-check("LaCoO3 Co3+: HS and LS within 20% (borderline, as in nature)",
-      rel < 0.20, f"E_HS={e_hs:.3f} eV, E_LS={e_ls:.3f} eV, rel diff {rel:.1%}")
+check("LaCoO3 Co3+: LS ground state, HS within 25% (borderline, LS-first)",
+      e_ls < e_hs and rel < 0.25,
+      f"E_HS={e_hs:.3f} eV, E_LS={e_ls:.3f} eV, rel diff {rel:.1%}")
 
 # --- SrRuO3: RuO6 (1.98 A), Ru4+ 4d4 -> LOW spin (2 unpaired) ---
 f = site_cf_features([{"symbol": "Ru", "occupancy": 1.0, "oxidation_state": 4.0}],

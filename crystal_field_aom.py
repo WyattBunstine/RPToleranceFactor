@@ -100,7 +100,14 @@ _RACAH_B = {
 }
 _RACAH_B_DEFAULT = 900.0
 _C_OVER_B = 4.2
-BETA_NEPHELAUXETIC = 0.75
+# Nephelauxetic reduction of the free-ion Racah parameters in solids.
+# CALIBRATED 2026-07-23 against 5,378 MPtrj DFT site magmoms (1,400 structures,
+# anion-gated): the fit pins the Delta/P RATIO (the e_sigma-scale x beta grid
+# is ratio-degenerate); folding the best ratio onto the physical absolute
+# scale (Delta_oct(M-O @ 2 A) = 3 e_sigma ~ 1.5 eV, E_SIGMA_SCALE = 1) gives
+# beta ~ 0.51 — a strong-covalency value, consistent with oxide/pnictide
+# solids. Ionic-3d HS/LS accuracy 72.2% vs 61.8% always-HS base rate.
+BETA_NEPHELAUXETIC = 0.51
 _CM1_TO_EV = 1.239841984e-4
 
 # Griffith mean pairing energies in terms of (B, C) by d-count (the counts
@@ -109,6 +116,22 @@ _PAIR_COEF = {4: (6.0, 5.0), 5: (7.5, 5.0), 6: (2.5, 4.0), 7: (4.0, 4.0)}
 _PAIR_COEF_DEFAULT = (5.0, 4.5)
 
 DEGENERACY_TOL_EV = 1e-3
+
+# Metal-row field multiplier: 4d/5d orbitals are more extended, so their
+# ligand-field splitting is ~1.5-2x the 3d value for the same ligands
+# (standard spectrochemistry: Delta grows ~50% 3d->4d and ~25% 4d->5d).
+# Applied per METAL species (eigenvalues scale linearly, so mixed sites
+# scale the shared base levels per species). Combined with the row-reduced
+# Racah B this is what quenches 4d/5d moments, as the MPtrj magmoms demand.
+ROW_ESIGMA_FACTOR = {"3d": 1.0, "4d": 1.6, "5d": 2.0}
+
+
+def metal_row_factor(symbol: str) -> float:
+    if symbol in _ROW_4D:
+        return ROW_ESIGMA_FACTOR["4d"]
+    if symbol in _ROW_5D:
+        return ROW_ESIGMA_FACTOR["5d"]
+    return ROW_ESIGMA_FACTOR["3d"]
 
 # d-s mixing strength (dimensionless). The metal (n+1)s orbital mixes into
 # whichever d combination has a nonzero TOTAL sigma overlap with the ligand
@@ -365,21 +388,27 @@ def site_cf_features(species: Sequence[Dict], neighbors: Sequence[Dict],
     if levels[-1] - levels[0] < 1e-9 and abs(levels[0]) < 1e-9:
         return zero
     w_tot, occ_avg, unp_avg = 0.0, np.zeros(5), 0.0
+    lev_avg = np.zeros(5)
     for sp, oxi, n_d in d_species:
         w = float(sp.get("occupancy", 1.0))
+        # per-species field scale (4d/5d see a larger Delta; eigenvalues of a
+        # linearly-scaled matrix scale linearly, so this is exact)
+        lev_sp = levels * metal_row_factor(sp["symbol"])
         P = pairing_energy_ev(sp["symbol"], oxi, n_d)
-        occ = fill_d_levels(levels, n_d, P)
+        occ = fill_d_levels(lev_sp, n_d, P)
         occ_avg += w * occ
         unp_avg += w * _unpaired(occ)
+        lev_avg += w * lev_sp
         w_tot += w
     if w_tot < 1e-9:
         return zero
     occ_avg /= w_tot
     unp_avg /= w_tot
-    centered = levels - levels.mean()
+    lev_avg /= w_tot
+    centered = lev_avg - lev_avg.mean()
     return {
         "cf_levels": [round(float(x), 6) for x in centered],
         "cf_occ": [round(float(x), 6) for x in occ_avg],
-        "cf_frontier_gap": round(_frontier_gap(levels, occ_avg), 6),
+        "cf_frontier_gap": round(_frontier_gap(lev_avg, occ_avg), 6),
         "cf_unpaired": round(unp_avg, 6),
     }

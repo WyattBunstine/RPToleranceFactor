@@ -1736,16 +1736,24 @@ def build_crystal_graph_from_cif(
     # Per-node incident-edge gather for the crystal-field pass: bond vector
     # pointing AWAY from the node, ECoN weight from the node's own perspective,
     # ligand element + electronegativity from the neighbor node.
+    # ANION GATE: only anion-role neighbors exert a ligand field. Metal-metal
+    # neighbors carry no ionic crystal field, and the MPtrj-magmom calibration
+    # showed the ungated model invents local moments for intermetallic sites
+    # that itinerant electrons quench (ungated MAE was WORSE than predicting
+    # zero; gated is the single largest calibration win). Sites with no anion
+    # neighbors (intermetallics/alloys) emit the zero CF block by construction.
     cf_neighbors: List[List[Dict[str, Any]]] = [[] for _ in range(n_nodes)]
     for edge in edges:
         src, tgt = edge["source"], edge["target"]
         vec = np.asarray(edge["cart_vec"], dtype=float)
-        cf_neighbors[src].append({
-            "vec": vec, "weight": float(edge["ecn_weight_source"]),
-            "ligand": nodes[tgt]["element"], "chi": nodes[tgt]["chi_pauling"]})
-        cf_neighbors[tgt].append({
-            "vec": -vec, "weight": float(edge["ecn_weight_target"]),
-            "ligand": nodes[src]["element"], "chi": nodes[src]["chi_pauling"]})
+        if ion_roles[tgt] == "anion":
+            cf_neighbors[src].append({
+                "vec": vec, "weight": float(edge["ecn_weight_source"]),
+                "ligand": nodes[tgt]["element"], "chi": nodes[tgt]["chi_pauling"]})
+        if ion_roles[src] == "anion":
+            cf_neighbors[tgt].append({
+                "vec": -vec, "weight": float(edge["ecn_weight_target"]),
+                "ligand": nodes[src]["element"], "chi": nodes[src]["chi_pauling"]})
 
     for idx, node in enumerate(nodes):
         cn = node_edge_counts[idx]
