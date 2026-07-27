@@ -188,6 +188,8 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
     if symbol in _D_GROUP and q > 0:
         return [0.0, 0.0, float(d_electron_count(symbol, q)), 0.0]
     # neutral valence occupancy by subshell (electrons outside the noble core)
+    is_f_block = getattr(el, "is_lanthanoid", False) or getattr(el, "is_actinoid", False)
+    is_d_block = symbol in _D_GROUP
     shells = el.full_electronic_structure
     n_max = max(n for n, _l, _o in shells)
     occ = [0.0, 0.0, 0.0, 0.0]  # s, p, d, f
@@ -212,6 +214,14 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
         occ[1] += take
         a -= take
         occ[0] += min(2.0 - occ[0], a)
+    # Convention (matches the ML-side element-agnostic representation): the d
+    # channel belongs to d-block ions ONLY and the f channel to d/f-block —
+    # a p-block element's filled (n-1)d10 / (n-2)f14 are core, not valence.
+    # Without this, Se2- reads d=10 and aliases with genuine d10 cations
+    # (Cu+), corrupting the d9-similarity channel the feature exists for.
+    if not is_d_block and not is_f_block:
+        occ[2] = 0.0
+        occ[3] = 0.0
     return [round(float(x), 6) for x in occ]
 
 
