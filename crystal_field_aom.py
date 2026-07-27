@@ -185,11 +185,21 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
     except Exception:  # noqa: BLE001
         return [0.0, 0.0, 0.0, 0.0]
     q = float(oxidation)
-    if symbol in _D_GROUP and q > 0:
-        return [0.0, 0.0, float(d_electron_count(symbol, q)), 0.0]
+    if symbol in _D_GROUP:
+        if q > 0:
+            return [0.0, 0.0, float(d_electron_count(symbol, q)), 0.0]
+        # metallic/anionic d-block: TABLE-driven neutral configuration. The
+        # pymatgen n_max heuristic breaks on exceptional configs (Pd 4d10 5s0
+        # has no n=5 shell, so 'valence' picked core 4s/4p); _D_NEUTRAL already
+        # encodes every s1/s0 anomaly. 5d-row ions carry the filled 4f14,
+        # matching the ML-side convention (Hf -> [2,0,2,14]).
+        d = float(_D_NEUTRAL[symbol])
+        s = float(_D_GROUP[symbol]) - d
+        f = 14.0 if symbol in _ROW_5D else 0.0
+        return [round(s, 6), 0.0, round(d, 6), f]
     # neutral valence occupancy by subshell (electrons outside the noble core)
     is_f_block = getattr(el, "is_lanthanoid", False) or getattr(el, "is_actinoid", False)
-    is_d_block = symbol in _D_GROUP
+    is_d_block = False
     shells = el.full_electronic_structure
     n_max = max(n for n, _l, _o in shells)
     occ = [0.0, 0.0, 0.0, 0.0]  # s, p, d, f
