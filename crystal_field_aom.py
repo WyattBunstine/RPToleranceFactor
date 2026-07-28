@@ -43,6 +43,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+# CF feature schema version: bump on ANY change to the emitted values (knobs,
+# physics, conventions). Stamped into graphs as g["cf_schema"] so re-bakes can
+# detect stale blocks (the resume-by-key-presence marker cannot; review
+# 2026-07-28). v2 = the 2026-07-28 physics fixes (continuity/clamp/hydride/
+# explicit-zero/dilution/bounded d-s mixing).
+CF_SCHEMA = 2
+
 # --- global calibration knob (MPtrj-magmom calibration adjusts this) ---------
 E_SIGMA_SCALE = 1.0
 
@@ -200,8 +207,12 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
             s0 = float(_D_GROUP[symbol]) - d0
             f0 = 14.0 if symbol in _ROW_5D else 0.0
             d1 = float(min(_D_GROUP[symbol] - 1.0, 10.0))
+            # f interpolates to the ionic convention's 0 as well — a constant
+            # f0 here left a 14-electron jump at q=1 for 5d ions (gap-sweep
+            # 2026-07-28: the continuity fix reintroduced a discontinuity).
             return [round((1.0 - q) * s0, 6), 0.0,
-                    round((1.0 - q) * d0 + q * d1, 6), f0]
+                    round((1.0 - q) * d0 + q * d1, 6),
+                    round((1.0 - q) * f0, 6)]
         # metallic/anionic d-block: TABLE-driven neutral configuration. The
         # pymatgen n_max heuristic breaks on exceptional configs (Pd 4d10 5s0
         # has no n=5 shell, so 'valence' picked core 4s/4p); _D_NEUTRAL already
