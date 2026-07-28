@@ -168,7 +168,10 @@ def d_electron_count(symbol: str, oxidation: float) -> Optional[float]:
         # artifacts; clamp rather than invent d>10 chemistry)
         return float(_D_NEUTRAL[symbol])
     if q < 1.0:
-        return (1.0 - q) * _D_NEUTRAL[symbol] + q * (g - 1.0)
+        # interpolation target clamped to 10: group-12 (Zn/Cd/Hg) has g-1 = 11
+        # but only 10 d slots — unclamped, Zn(q=0.5) read d10.5 and the q=1
+        # boundary jumped by a full electron (review 2026-07-28).
+        return (1.0 - q) * _D_NEUTRAL[symbol] + q * min(g - 1.0, 10.0)
     return float(min(max(g - q, 0.0), 10.0))
 
 
@@ -186,8 +189,19 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
         return [0.0, 0.0, 0.0, 0.0]
     q = float(oxidation)
     if symbol in _D_GROUP:
-        if q > 0:
+        if q >= 1.0:
             return [0.0, 0.0, float(d_electron_count(symbol, q)), 0.0]
+        if 0.0 < q < 1.0:
+            # CONTINUOUS metallic->ionic crossover for the whole vector, not just
+            # the d channel: the old q>0 branch zeroed s discontinuously at q->0+
+            # (Fe q=0.001 lost its 2 s-electrons; review 2026-07-28). Interpolate
+            # between the neutral table config and the q=1 ionic config.
+            d0 = float(_D_NEUTRAL[symbol])
+            s0 = float(_D_GROUP[symbol]) - d0
+            f0 = 14.0 if symbol in _ROW_5D else 0.0
+            d1 = float(min(_D_GROUP[symbol] - 1.0, 10.0))
+            return [round((1.0 - q) * s0, 6), 0.0,
+                    round((1.0 - q) * d0 + q * d1, 6), f0]
         # metallic/anionic d-block: TABLE-driven neutral configuration. The
         # pymatgen n_max heuristic breaks on exceptional configs (Pd 4d10 5s0
         # has no n=5 shell, so 'valence' picked core 4s/4p); _D_NEUTRAL already
@@ -228,12 +242,23 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
             take = min(occ[li], r)
             occ[li] -= take
             r -= take
-    elif q < 0:    # anion: fill outer p then s
+    elif q < 0:    # anion: fill the partially-occupied valence subshell first.
+        # p-block anions (O2-, Cl-) fill p then s; s-block anions (H-, Li-)
+        # have an EMPTY valence p and fill s first — the old unconditional
+        # p-first fill gave hydride H- a phantom open p shell ([1,1,0,0]
+        # instead of closed-shell 1s2 [2,0,0,0]; review 2026-07-28 — hydrides
+        # are core SC chemistry, LaH10/H3S).
         a = -q
-        take = min(6.0 - occ[1], a)
-        occ[1] += take
-        a -= take
-        occ[0] += min(2.0 - occ[0], a)
+        if occ[1] > 0:
+            take = min(6.0 - occ[1], a)
+            occ[1] += take
+            a -= take
+            occ[0] += min(2.0 - occ[0], a)
+        else:
+            take = min(2.0 - occ[0], a)
+            occ[0] += take
+            a -= take
+            occ[1] += min(6.0, a)
     # Convention (matches the ML-side element-agnostic representation): the d
     # channel belongs to d-block ions ONLY and the f channel to d/f-block —
     # a p-block element's filled (n-1)d10 / (n-2)f14 are core, not valence.
@@ -246,9 +271,14 @@ def valence_subshells(symbol: str, oxidation: float) -> List[float]:
 
 
 def _species_oxidation(sp: Dict, default: float) -> float:
-    """Per-species oxidation state with a node-level fallback: the builder's
-    species dicts carry 'oxi_state' only when the input structure was
-    oxidation-decorated; the guessed per-site value lives on the node."""
+    """Per-species oxidation state with a node-level fallback. Builder species
+    dicts ALWAYS carry 'oxi_state' (0.0 when undecorated) plus 'has_explicit_oxi';
+    a decorated zero is a real oxidation state (mixed-valence sites: Cu2+/Cu0)
+    and must NOT be replaced by the site-average default (review 2026-07-28)."""
+    if sp.get("has_explicit_oxi"):
+        v = sp.get("oxi_state")
+        if v is not None:
+            return float(v)
     for key in ("oxi_state", "oxidation_state"):
         v = sp.get(key)
         if v is not None and abs(float(v)) > 1e-8:
@@ -277,7 +307,10 @@ def site_valence_subshells(species: Sequence[Dict],
 def _e_sigma(ligand_symbol: str, chi_pauling: Optional[float] = None) -> float:
     e = E_SIGMA_EV.get(ligand_symbol)
     if e is None:
-        chi = chi_pauling if chi_pauling else 2.0
+        # NaN survives truthiness (pymatgen Element.X is NaN, not None, for
+        # He/Ne/Ar) and would poison the whole AOM matrix via max(NaN, floor).
+        chi = (chi_pauling if chi_pauling is not None
+               and not math.isnan(chi_pauling) and chi_pauling else 2.0)
         e = max(E_SIGMA_EV["O"] * (chi / _CHI_O), E_SIGMA_FLOOR_EV)
     return e * E_SIGMA_SCALE
 
@@ -306,6 +339,7 @@ def aom_levels(neighbors: Sequence[Dict]) -> np.ndarray:
     M = np.zeros((5, 5))
     v = np.zeros(5)
     s_tot = 0.0
+    n_gated = 0
     for nb in neighbors:
         vec = np.asarray(nb["vec"], dtype=float)
         r = float(np.linalg.norm(vec))
@@ -317,12 +351,21 @@ def aom_levels(neighbors: Sequence[Dict]) -> np.ndarray:
         M += strength * np.outer(f, f)
         v += strength * f
         s_tot += strength
-    if K_SD > 0.0 and s_tot > 1e-12:
+        n_gated += 1
+    if K_SD > 0.0 and s_tot > 1e-12 and n_gated > 1:
         # frame-invariant d-s mixing depression (see K_SD note): rank-1
         # lowering along the net-sigma-overlap direction; identically zero
-        # for octahedra/tetrahedra where v vanishes by symmetry.
-        M -= (K_SD / s_tot) * np.outer(v, v)
-    return np.sort(np.linalg.eigvalsh(M))
+        # for octahedra/tetrahedra where v vanishes by symmetry. The
+        # (1 - 1/n) factor bounds it for LOW coordination: unscaled, K_SD=1
+        # cancelled the ENTIRE field of 1-coordinate and collinear sites
+        # exactly (M and vv^T are both rank-1 there — terminal M-O units
+        # emitted the all-zero block), and K_SD=2 drove the matrix negative-
+        # definite (review 2026-07-28). n=1 -> no correction; octahedra
+        # unaffected (v=0); calibration insensitive (k_sd grid was ~flat).
+        M -= (K_SD * (1.0 - 1.0 / n_gated) / s_tot) * np.outer(v, v)
+    levels = np.sort(np.linalg.eigvalsh(M))
+    # d-s mixing depresses toward the nonbonding floor, never below it.
+    return np.maximum(levels, 0.0) if levels[0] < 0 else levels
 
 
 def pairing_energy_ev(symbol: str, oxidation: float, n_d: float) -> float:
@@ -423,7 +466,14 @@ def site_cf_features(species: Sequence[Dict], neighbors: Sequence[Dict],
     levels = aom_levels(neighbors)
     if levels[-1] - levels[0] < 1e-9 and abs(levels[0]) < 1e-9:
         return zero
-    w_tot, occ_avg, unp_avg = 0.0, np.zeros(5), 0.0
+    # Normalize over the TOTAL site occupancy (all non-vacancy species), not
+    # just the d-species: a dilute dopant (Mg0.95Mn0.05) must emit a DILUTED
+    # CF block (cf_unpaired 0.25, not the full d5's 5.0) — matching
+    # site_valence_subshells' convention and the per-site DFT magmoms the
+    # feature is calibrated against (review 2026-07-28).
+    w_tot = sum(float(sp.get("occupancy", 1.0)) for sp in species
+                if sp.get("symbol") not in (None, "__vac__"))
+    occ_avg, unp_avg = np.zeros(5), 0.0
     lev_avg = np.zeros(5)
     for sp, oxi, n_d in d_species:
         w = float(sp.get("occupancy", 1.0))
@@ -435,7 +485,6 @@ def site_cf_features(species: Sequence[Dict], neighbors: Sequence[Dict],
         occ_avg += w * occ
         unp_avg += w * _unpaired(occ)
         lev_avg += w * lev_sp
-        w_tot += w
     if w_tot < 1e-9:
         return zero
     occ_avg /= w_tot

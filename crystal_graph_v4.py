@@ -1775,10 +1775,14 @@ def build_crystal_graph_from_cif(
         # Species entries carry explicit oxi_state only for oxidation-decorated
         # inputs; the guessed per-site value (node["oxidation_state"]) is the
         # fallback for each species on the site.
+        # Use the UNSTRIPPED species_infos (carries has_explicit_oxi) so a
+        # decorated zero oxidation on a mixed-valence site is honored rather
+        # than replaced by the site average (review 2026-07-28); node["species"]
+        # strips that flag for the public schema.
         node["valence"] = site_valence_subshells(
-            node["species"], default_oxidation=node["oxidation_state"])
+            species_infos[idx], default_oxidation=node["oxidation_state"])
         node.update(site_cf_features(
-            node["species"], cf_neighbors[idx],
+            species_infos[idx], cf_neighbors[idx],
             default_oxidation=node["oxidation_state"]))
 
     # Spacegroup is metadata-only (nothing downstream of the graph needs it).
