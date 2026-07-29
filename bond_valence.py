@@ -48,11 +48,15 @@ BA_R0 = {
     ("Mn", 4, "O"): 1.753, ("Cr", 3, "O"): 1.724,
 }
 
-# Global distance scale hook (pymatgen's scale_factor idea): DFT-relaxed MP
-# structures carry GGA-stretched bonds (~1-2% on a), which reads BVS
-# systematically low. To be CALIBRATED on the MPtrj corpus (per the magmom
-# calibration pattern) before the feature ships; 1.0 until then.
-SCALE_FACTOR = 1.0
+# Global distance scale (pymatgen's scale_factor idea): DFT-relaxed MP
+# structures carry GGA-stretched bonds, reading BVS systematically low.
+# CALIBRATED 2026-07-29 on 12,970 unambiguous MPtrj TM-cation sites (the
+# magmom-calibration cache): median BVS/formal = 0.902 -> 1.6% distance
+# correction. 3d elements are tight/uniform (median ratios 0.86-0.94: Fe .91,
+# Mn .93, Cu .94, Co .90, Ni .86, Cr .86, V .81); 4d/5d are NOISY under the
+# universal parameters (Ru .69, Re 1.31, Nb 1.22) — documented, not per-element
+# fitted (that would overfit formal-state conventions; the encoder sees Z).
+SCALE_FACTOR = 0.984
 
 
 def pair_r0(sym_a: str, sym_b: str) -> Optional[float]:
