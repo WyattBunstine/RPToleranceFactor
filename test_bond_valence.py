@@ -92,6 +92,48 @@ lacuo3 = Structure(Lattice.cubic(3.82), ["La", "Cu", "O", "O", "O"],
 cu3 = site_bvs("Cu", nn_records(lacuo3, 1, 2.6)[0], center_valence=3)
 check("LaCuO3 (real Cu3+ geometry) reads high", cu3 > 2.7, f"{cu3:.2f}")
 
+print("== 4. edge cases: intermetallics + organics (2026-07-29 audit) ==")
+# Intermetallics: metal-metal pairs must contribute NOTHING (same-element rule
+# + the ELECTRONEG gate) — no invented valence for metallic sites.
+cu_fcc = Structure.from_spacegroup("Fm-3m", Lattice.cubic(3.615), ["Cu"], [[0, 0, 0]])
+check("elemental Cu: BVS exactly 0", site_bvs("Cu", nn_records(cu_fcc, 0, 2.8)[0]) == 0.0)
+nb3sn = Structure(Lattice.cubic(5.29), ["Nb"] * 6 + ["Sn"] * 2,
+                  [[.25, 0, .5], [.75, 0, .5], [.5, .25, 0], [.5, .75, 0],
+                   [0, .5, .25], [0, .5, .75], [0, 0, 0], [.5, .5, .5]])
+check("Nb3Sn (A15): BVS exactly 0 on all sites",
+      all(site_bvs(sym(nb3sn[i]), nn_records(nb3sn, i, 3.0)[0]) == 0.0
+          for i in range(len(nb3sn))))
+# MgB2 is the accepted quasi-ionic boride: Mg ~+2 donating to the boron sheets
+mgb2 = Structure(Lattice.hexagonal(3.086, 3.524), ["Mg", "B", "B"],
+                 [[0, 0, 0], [1 / 3, 2 / 3, .5], [2 / 3, 1 / 3, .5]])
+mgv = site_bvs("Mg", nn_records(mgb2, 0, 2.6)[0])
+check("MgB2 Mg ~ +2 (quasi-ionic boride)", 1.8 < mgv < 2.7, f"{mgv:.2f}")
+# KNOWN BIAS (documented, not fixed): universal Fe/Se pair reads FeSe Fe ~+3.0
+# vs formal +2 (~50% high) — to be absorbed by the MPtrj per-pair/scale
+# calibration before the feature ships. Tolerance encodes the bias.
+fese = Structure(Lattice.tetragonal(3.77, 5.52), ["Fe", "Fe", "Se", "Se"],
+                 [[.75, .25, 0], [.25, .75, 0], [.25, .25, .27], [.75, .75, .73]])
+fev = site_bvs("Fe", nn_records(fese, 0, 2.8)[0])
+check("FeSe Fe in the documented-bias band (+2.4-3.3)", 2.4 < fev < 3.3, f"{fev:.2f}")
+
+# Organics: short covalent bonds must NOT explode the exponential; signs follow
+# the electronegativity convention (bond-valence ionic picture).
+box = Lattice.cubic(12.0)
+co2 = Structure(box, ["C", "O", "O"],
+                [[.5, .5, .5], [.5 + 0.0968, .5, .5], [.5 - 0.0968, .5, .5]])
+cv = site_bvs("C", nn_records(co2, 0, 1.5)[0])
+check("CO2 molecular C ~ +4", 3.7 < cv < 4.6, f"{cv:.2f}")
+import math as _m
+cs = [[.5 + 0.1158 * _m.cos(k * _m.pi / 3), .5 + 0.1158 * _m.sin(k * _m.pi / 3), .5] for k in range(6)]
+hs = [[.5 + 0.2067 * _m.cos(k * _m.pi / 3), .5 + 0.2067 * _m.sin(k * _m.pi / 3), .5] for k in range(6)]
+benz = Structure(box, ["C"] * 6 + ["H"] * 6, cs + hs)
+cb = site_bvs("C", nn_records(benz, 0, 1.6)[0])
+check("benzene C bounded (ring C-C contribute 0; one C-H each)", -1.5 < cb < -0.8, f"{cb:.2f}")
+h2o = Structure(box, ["O", "H", "H"],
+                [[.5, .5, .5], [.5 + 0.0757, .5 + 0.0487, .5], [.5 - 0.0757, .5 + 0.0487, .5]])
+ov = site_bvs("O", nn_records(h2o, 0, 1.4)[0])
+check("H2O O bounded (KNOWN O-H undercount, -1.0 to -2.2)", -2.2 < ov < -1.0, f"{ov:.2f}")
+
 # mixed-site wrapper normalization
 ours, _ = nn_records(mgo, 0, 2.5)
 half = site_bvs_mixed([{"symbol": "Mg", "occupancy": 0.5}], ours)
