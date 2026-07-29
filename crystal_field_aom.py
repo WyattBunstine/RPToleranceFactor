@@ -48,7 +48,7 @@ import numpy as np
 # detect stale blocks (the resume-by-key-presence marker cannot; review
 # 2026-07-28). v2 = the 2026-07-28 physics fixes (continuity/clamp/hydride/
 # explicit-zero/dilution/bounded d-s mixing).
-CF_SCHEMA = 2
+CF_SCHEMA = 3
 
 # --- global calibration knob (MPtrj-magmom calibration adjusts this) ---------
 E_SIGMA_SCALE = 1.0

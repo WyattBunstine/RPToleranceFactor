@@ -128,7 +128,8 @@ def site_bvs(center_symbol: str, neighbors: Sequence[Dict],
     return total
 
 
-def site_bvs_mixed(species: Sequence[Dict], neighbors: Sequence[Dict]) -> float:
+def site_bvs_mixed(species: Sequence[Dict], neighbors: Sequence[Dict],
+                   default_oxidation: float = 0.0) -> float:
     """Occupancy-weighted BVS over a (possibly mixed) site's species.
 
     The geometry (and thus each bond length) is shared by all species on the
@@ -144,7 +145,11 @@ def site_bvs_mixed(species: Sequence[Dict], neighbors: Sequence[Dict]) -> float:
         if sym is None or sym == "__vac__":
             continue
         w_tot += w
-        tot += w * site_bvs(sym, neighbors,
-                            center_valence=sp.get("oxi_state",
-                                                  sp.get("oxidation_state")))
+        # per-species oxidation with the node-level fallback (same convention
+        # as the CF functions): undecorated species carry oxi_state 0.0, which
+        # must not select the wrong BA parameter row (Cu+ vs Cu2+).
+        v = sp.get("oxi_state", sp.get("oxidation_state"))
+        if not sp.get("has_explicit_oxi") and (v is None or abs(float(v)) < 1e-8):
+            v = default_oxidation
+        tot += w * site_bvs(sym, neighbors, center_valence=v)
     return tot / w_tot if w_tot > 1e-9 else 0.0

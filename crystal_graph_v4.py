@@ -75,6 +75,7 @@ from pymatgen.io.cif import CifParser
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 from crystal_field_aom import site_cf_features, site_valence_subshells
+from bond_valence import site_bvs_mixed
 
 # Graph schema version. Bumped when node/edge schema changes meaningfully.
 # v4.2 — adds species_vec (occupied species + __vac__ entry) for fractional
@@ -1743,6 +1744,11 @@ def build_crystal_graph_from_cif(
     # zero; gated is the single largest calibration win). Sites with no anion
     # neighbors (intermetallics/alloys) emit the zero CF block by construction.
     cf_neighbors: List[List[Dict[str, Any]]] = [[] for _ in range(n_nodes)]
+    # BVS gather: COUNTER-role pairs in both directions (a cation sums over its
+    # anions AND an anion over its cations — unlike the CF gather, which is
+    # anion-ligand-only). bond_valence's own electronegativity/same-element
+    # gates make metal-metal pairs contribute nothing regardless.
+    bvs_neighbors: List[List[Dict[str, Any]]] = [[] for _ in range(n_nodes)]
     for edge in edges:
         src, tgt = edge["source"], edge["target"]
         vec = np.asarray(edge["cart_vec"], dtype=float)
@@ -1754,6 +1760,10 @@ def build_crystal_graph_from_cif(
             cf_neighbors[tgt].append({
                 "vec": -vec, "weight": float(edge["ecn_weight_target"]),
                 "ligand": nodes[src]["element"], "chi": nodes[src]["chi_pauling"]})
+        if ion_roles[src] != ion_roles[tgt]:
+            d = float(np.linalg.norm(vec))
+            bvs_neighbors[src].append({"dist": d, "ligand": nodes[tgt]["element"]})
+            bvs_neighbors[tgt].append({"dist": d, "ligand": nodes[src]["element"]})
 
     for idx, node in enumerate(nodes):
         cn = node_edge_counts[idx]
@@ -1784,6 +1794,13 @@ def build_crystal_graph_from_cif(
         node.update(site_cf_features(
             species_infos[idx], cf_neighbors[idx],
             default_oxidation=node["oxidation_state"]))
+        # v4.4/CF_SCHEMA-3: bond-valence block — geometric oxidation (bvs) and
+        # its deviation from the formal assignment (strain / mis-assignment on
+        # relaxed structures; the doping displacement on synth_doped ones).
+        _bvs = site_bvs_mixed(species_infos[idx], bvs_neighbors[idx],
+                              default_oxidation=node["oxidation_state"])
+        node["bvs"] = round(float(_bvs), 6)
+        node["bvs_mismatch"] = round(float(_bvs - node["oxidation_state"]), 6)
 
     # Spacegroup is metadata-only (nothing downstream of the graph needs it).
     # Skippable because spglib is the wrong tool for off-equilibrium structures
