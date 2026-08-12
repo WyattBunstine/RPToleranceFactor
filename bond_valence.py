@@ -21,6 +21,20 @@ a small per-valence Brown-Altermatt override table (BA_R0, b=0.37) for the
 elements where the element-averaged universal fit is badly wrong (Cu2+
 foremost). Universal parameters come from pymatgen, so with no valence hint
 our numbers match its calculate_bv_sum oracle bit-for-bit.
+
+Symmetry + role conventions (2026-08-11 audit fixes, CF_SCHEMA 4):
+  - ONE parameter set per bond: the BA override row is selected by the ordered
+    (cation, anion) pair — the cation end is the role-cation when a role is
+    given, else the more electropositive end — so both directions of a bond
+    count the SAME |v_ij| and the per-structure sum rule holds. (Before, the
+    override applied only center-side: a Cu2+-O bond added +0.60 to Cu but
+    only -0.27 to O — every cuprate O read ~0.5 under-bonded.)
+  - center_role ("cation"/"anion"), when supplied by the graph builder, sets
+    the sign; a bond whose electronegativity ordering STRICTLY contradicts the
+    role (late-TM chalcogenides: IrTe2 has X_Ir > X_Te with Te the formal
+    anion) is metallic/covalent, not ionic — it contributes ZERO, matching the
+    CF anion-gate philosophy. Without a role (oracle path, direct calls) the
+    legacy pymatgen X-sign convention applies unchanged.
 """
 from __future__ import annotations
 
@@ -69,34 +83,57 @@ def pair_r0(sym_a: str, sym_b: str) -> Optional[float]:
     return r1 + r2 - r1 * r2 * (math.sqrt(c1) - math.sqrt(c2)) ** 2 / (c1 * r1 + c2 * r2)
 
 
-def _ba_lookup(sym_center: str, sym_ligand: str, valence) -> Optional[float]:
+def _ba_lookup(sym_cation: str, sym_anion: str, valence) -> Optional[float]:
+    """BA override R0 for the ordered (cation, anion) pair — callers pass the
+    bond's cation end regardless of which site is summing (CF_SCHEMA 4)."""
     if valence is None:
         return None
     cands = [(abs(v - valence), r) for (c, v, a), r in BA_R0.items()
-             if c == sym_center and a == sym_ligand]
+             if c == sym_cation and a == sym_anion]
     if not cands:
         return None
     return min(cands)[1]
 
 
 def bond_valence(sym_center: str, sym_ligand: str, dist: float,
-                 center_valence=None) -> float:
+                 center_valence=None, ligand_valence=None,
+                 center_role: Optional[str] = None) -> float:
     """Signed valence contribution of ONE bond to the center's sum.
 
     pymatgen's convention: counted only when the elements differ and at least
-    one is electronegative-listed; positive when the center is the more
-    electropositive partner (a cation center accumulates positive valence).
-    center_valence (the FORMAL guess, optional) selects a Brown-Altermatt
-    override where tabulated (nearest valence); mild circularity, weak
-    dependence — universal fallback otherwise.
+    one is electronegative-listed. The BA override row is keyed on the ordered
+    (cation, anion) pair — cation end from center_role when given, else from
+    electronegativity — so the magnitude is direction-independent.
+    center_valence / ligand_valence (FORMAL guesses, optional) select the
+    Brown-Altermatt override where tabulated (nearest valence); mild
+    circularity, weak dependence — universal fallback otherwise.
+    center_role "cation"/"anion" sets the sign and gates out bonds whose
+    electronegativity ordering strictly contradicts the role (metallic/
+    covalent, e.g. Ir-Te); None (or "neutral") keeps the legacy X-sign path.
     """
     if sym_center == sym_ligand:
         return 0.0
     el_c, el_l = Element(sym_center), Element(sym_ligand)
     if el_c not in ELECTRONEG and el_l not in ELECTRONEG:
         return 0.0
+    if center_role == "cation":
+        if el_c.X > el_l.X:
+            return 0.0     # role says donor, X says acceptor: not an ionic bond
+        sign = 1.0
+        cat_sym, cat_val, an_sym = sym_center, center_valence, sym_ligand
+    elif center_role == "anion":
+        if el_c.X < el_l.X:
+            return 0.0
+        sign = -1.0
+        cat_sym, cat_val, an_sym = sym_ligand, ligand_valence, sym_center
+    elif el_c.X < el_l.X:  # no role: pymatgen's X-ordering convention
+        sign = 1.0
+        cat_sym, cat_val, an_sym = sym_center, center_valence, sym_ligand
+    else:
+        sign = -1.0
+        cat_sym, cat_val, an_sym = sym_ligand, ligand_valence, sym_center
     d = dist * SCALE_FACTOR
-    r0_ba = _ba_lookup(sym_center, sym_ligand, center_valence)
+    r0_ba = _ba_lookup(cat_sym, an_sym, cat_val)
     if r0_ba is not None:
         vij = math.exp((r0_ba - d) / _B_BA)
     else:
@@ -104,17 +141,21 @@ def bond_valence(sym_center: str, sym_ligand: str, dist: float,
         if r0 is None:
             return 0.0
         vij = math.exp((r0 - d) / _B)
-    return vij if el_c.X < el_l.X else -vij
+    return sign * vij
 
 
 def site_bvs(center_symbol: str, neighbors: Sequence[Dict],
-             center_valence=None) -> float:
+             center_valence=None, center_role: Optional[str] = None) -> float:
     """BVS of one (single-species) site over its bonding neighbors.
 
     neighbors: [{"vec": cartesian bond vector OR "dist": length,
-                 "ligand": element symbol}, ...] — the same records the AOM
-    gather produces (ECoN weights are deliberately IGNORED: classic BVS sums
-    plain exp-decayed bonds; the 0.31 A decay already suppresses far shells).
+                 "ligand": element symbol,
+                 "ligand_oxi": ligand site's formal oxidation (optional)}, ...]
+    — the same records the AOM gather produces (ECoN weights are deliberately
+    IGNORED: classic BVS sums plain exp-decayed bonds; the 0.31 A decay
+    already suppresses far shells). ligand_oxi selects the BA override row
+    when the ligand is the cation end (anion-center bonds); absent, those
+    bonds fall back to the universal parameters.
     """
     total = 0.0
     for nb in neighbors:
@@ -124,12 +165,15 @@ def site_bvs(center_symbol: str, neighbors: Sequence[Dict],
         if d < 1e-6:
             continue
         total += bond_valence(center_symbol, nb["ligand"], d,
-                              center_valence=center_valence)
+                              center_valence=center_valence,
+                              ligand_valence=nb.get("ligand_oxi"),
+                              center_role=center_role)
     return total
 
 
 def site_bvs_mixed(species: Sequence[Dict], neighbors: Sequence[Dict],
-                   default_oxidation: float = 0.0) -> float:
+                   default_oxidation: float = 0.0,
+                   center_role: Optional[str] = None) -> float:
     """Occupancy-weighted BVS over a (possibly mixed) site's species.
 
     The geometry (and thus each bond length) is shared by all species on the
@@ -151,5 +195,6 @@ def site_bvs_mixed(species: Sequence[Dict], neighbors: Sequence[Dict],
         v = sp.get("oxi_state", sp.get("oxidation_state"))
         if not sp.get("has_explicit_oxi") and (v is None or abs(float(v)) < 1e-8):
             v = default_oxidation
-        tot += w * site_bvs(sym, neighbors, center_valence=v)
+        tot += w * site_bvs(sym, neighbors, center_valence=v,
+                            center_role=center_role)
     return tot / w_tot if w_tot > 1e-9 else 0.0

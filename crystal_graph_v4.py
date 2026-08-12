@@ -1762,8 +1762,13 @@ def build_crystal_graph_from_cif(
                 "ligand": nodes[src]["element"], "chi": nodes[src]["chi_pauling"]})
         if ion_roles[src] != ion_roles[tgt]:
             d = float(np.linalg.norm(vec))
-            bvs_neighbors[src].append({"dist": d, "ligand": nodes[tgt]["element"]})
-            bvs_neighbors[tgt].append({"dist": d, "ligand": nodes[src]["element"]})
+            # ligand_oxi: the BA override row must be selected by the CATION
+            # end of the bond whichever side is summing (CF_SCHEMA-4 symmetry
+            # fix), so anion centers need their cation ligand's valence.
+            bvs_neighbors[src].append({"dist": d, "ligand": nodes[tgt]["element"],
+                                       "ligand_oxi": nodes[tgt]["oxidation_state"]})
+            bvs_neighbors[tgt].append({"dist": d, "ligand": nodes[src]["element"],
+                                       "ligand_oxi": nodes[src]["oxidation_state"]})
 
     for idx, node in enumerate(nodes):
         cn = node_edge_counts[idx]
@@ -1794,11 +1799,14 @@ def build_crystal_graph_from_cif(
         node.update(site_cf_features(
             species_infos[idx], cf_neighbors[idx],
             default_oxidation=node["oxidation_state"]))
-        # v4.4/CF_SCHEMA-3: bond-valence block — geometric oxidation (bvs) and
+        # v4.4/CF_SCHEMA-3+: bond-valence block — geometric oxidation (bvs) and
         # its deviation from the formal assignment (strain / mis-assignment on
         # relaxed structures; the doping displacement on synth_doped ones).
+        # center_role (CF_SCHEMA 4) sets the sign and zeroes bonds whose
+        # electronegativity ordering contradicts the role (Ir-Te class).
         _bvs = site_bvs_mixed(species_infos[idx], bvs_neighbors[idx],
-                              default_oxidation=node["oxidation_state"])
+                              default_oxidation=node["oxidation_state"],
+                              center_role=ion_roles[idx])
         node["bvs"] = round(float(_bvs), 6)
         node["bvs_mismatch"] = round(float(_bvs - node["oxidation_state"]), 6)
 

@@ -159,6 +159,59 @@ bvmod.SCALE_FACTOR = _SHIPPED_SCALE
 cal = site_bvs("Cu", nn_records(lco, cu_i2, 3.0)[0], center_valence=2)
 check("shipped scale RAISES DFT-relaxed BVS toward formal (La2CuO4)",
       cal > cu_unscaled, f"{cu_unscaled:.2f} -> {cal:.2f}")
+
+print("== 6. CF_SCHEMA-4: direction-symmetric BA override + role gate ==")
+# (the 2026-08-11 audit holes: no test exercised the ANION side of a
+#  BA-override bond, nor a role/electronegativity-conflicted pair)
+from bond_valence import bond_valence
+bvmod.SCALE_FACTOR = 1.0
+cu_side = bond_valence("Cu", "O", 1.90, center_valence=2, center_role="cation")
+o_side = bond_valence("O", "Cu", 1.90, ligand_valence=2, center_role="anion")
+check("Cu2+-O bond: SAME magnitude from both ends (shared BA row)",
+      cu_side > 0 and abs(cu_side + o_side) < 1e-12,
+      f"Cu {cu_side:+.3f} / O {o_side:+.3f}")
+o_univ = bond_valence("O", "Cu", 1.90, center_role="anion")
+check("anion end without ligand_oxi falls back to universal (builder always threads it)",
+      abs(o_univ) < abs(cu_side), f"{o_univ:+.3f}")
+# Ir-Te class: formal anion Te is MORE electropositive than Ir -> metallic
+# bond, zero from BOTH ends (pre-fix: Te read +4.3, mismatch +6.3)
+check("role/X conflict zeroed from the anion end (IrTe2 class)",
+      bond_valence("Te", "Ir", 2.65, center_valence=-2, center_role="anion") == 0.0)
+check("role/X conflict zeroed from the cation end (IrTe2 class)",
+      bond_valence("Ir", "Te", 2.65, center_valence=4, center_role="cation") == 0.0)
+legacy_te = bond_valence("Te", "Ir", 2.65)
+check("no-role path keeps the pymatgen X-sign convention (oracle unchanged)",
+      legacy_te > 0, f"{legacy_te:+.3f}")
+# structure-level: with roles + ligand_oxi threaded (the builder path), every
+# bond cancels between its two ends -> total BVS of an ionic crystal is ~0,
+# and cuprate O reads ~ -2 (pre-fix ~ -1.7: the Cu-side-only override)
+OXI = {"La": 3.0, "Cu": 2.0, "O": -2.0}
+def rec_oxi(st, i, cutoff=3.0):
+    return [{"dist": float(nn.nn_distance), "ligand": sym(nn),
+             "ligand_oxi": OXI[sym(nn)]} for nn in st.get_neighbors(st[i], cutoff)]
+tot = sum(site_bvs(sym(lco[i]), rec_oxi(lco, i), center_valence=OXI[sym(lco[i])],
+                   center_role="cation" if OXI[sym(lco[i])] > 0 else "anion")
+          for i in range(len(lco)))
+check("La2CuO4 sum rule: total BVS ~ 0 under symmetric counting",
+      abs(tot) < 1e-9, f"sum {tot:.2e}")
+# planar O (2 Cu bonds) must gain the full Cu-side BA weight it was missing;
+# Cu-free O (apical here — no Cu inside the cutoff) must be BIT-identical.
+# (absolute ~-2 readings need experimental geometry + shipped scale — that's
+# the pack-level check, not this unscaled DFT lattice.)
+def rec_plain(st, i, cutoff=3.0):
+    return [{"dist": float(nn.nn_distance), "ligand": sym(nn)}
+            for nn in st.get_neighbors(st[i], cutoff)]
+o_pl = next(i for i in range(len(lco)) if sym(lco[i]) == "O"
+            and sum(1 for nn in lco.get_neighbors(lco[i], 3.0) if sym(nn) == "Cu") == 2)
+o_free = next(i for i in range(len(lco)) if sym(lco[i]) == "O"
+              and not any(sym(nn) == "Cu" for nn in lco.get_neighbors(lco[i], 3.0)))
+d_pl = (site_bvs("O", rec_oxi(lco, o_pl), center_valence=-2, center_role="anion")
+        - site_bvs("O", rec_plain(lco, o_pl), center_valence=-2, center_role="anion"))
+check("planar O gains the missing Cu-side BA weight (delta < -0.4)",
+      d_pl < -0.4, f"delta {d_pl:+.3f}")
+d_free = (site_bvs("O", rec_oxi(lco, o_free), center_valence=-2, center_role="anion")
+          - site_bvs("O", rec_plain(lco, o_free), center_valence=-2, center_role="anion"))
+check("Cu-free O bit-identical under the fix", d_free == 0.0, f"delta {d_free:+.3f}")
 bvmod.SCALE_FACTOR = _SHIPPED_SCALE
 
 n = sum(PASS)

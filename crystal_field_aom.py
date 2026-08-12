@@ -47,8 +47,10 @@ import numpy as np
 # physics, conventions). Stamped into graphs as g["cf_schema"] so re-bakes can
 # detect stale blocks (the resume-by-key-presence marker cannot; review
 # 2026-07-28). v2 = the 2026-07-28 physics fixes (continuity/clamp/hydride/
-# explicit-zero/dilution/bounded d-s mixing).
-CF_SCHEMA = 3
+# explicit-zero/dilution/bounded d-s mixing). v4 = the 2026-08-11 BVS fixes
+# (direction-symmetric BA override selection + role/electronegativity
+# conflict gate — bvs/bvs_mismatch change on cuprates and Ir-Te-class rows).
+CF_SCHEMA = 4
 
 # --- global calibration knob (MPtrj-magmom calibration adjusts this) ---------
 E_SIGMA_SCALE = 1.0
