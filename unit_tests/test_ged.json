@@ -54,6 +54,105 @@
       "cost_function": "v1"
     },
     {
+      "id": "sr09la01tio3_self_ged",
+      "type": "ged",
+      "description": "Sr0.9La0.1TiO3 vs itself (fractional A-site occupation): self-comparison must return cost=0",
+      "graph_a": "Sr0.9La0.1TiO3_synthetic",
+      "graph_b": "Sr0.9La0.1TiO3_synthetic",
+      "cif_a": "Sr0.9La0.1TiO3_synthetic.cif",
+      "cif_b": "Sr0.9La0.1TiO3_synthetic.cif",
+      "assertions": [
+        {
+          "assert": "cost",
+          "description": "Self-comparison of fractionally occupied graph must return cost=0",
+          "op": "le",
+          "value": 0.0
+        },
+        {
+          "assert": "unassigned_a_count",
+          "op": "le",
+          "value": 0
+        },
+        {
+          "assert": "unassigned_b_count",
+          "op": "le",
+          "value": 0
+        }
+      ],
+      "tags": [
+        "core",
+        "fractional"
+      ],
+      "optimizer": "v1",
+      "cost_function": "v1"
+    },
+    {
+      "id": "srtio3_vs_sr09la01tio3_ged",
+      "type": "ged",
+      "description": "SrTiO3 vs Sr0.9La0.1TiO3: same topology, fractional A-site doping is topology-equivalent under dominant-species cost; cost must be 0",
+      "graph_a": "SrTiO3_mp-5229",
+      "graph_b": "Sr0.9La0.1TiO3_synthetic",
+      "cif_a": "SrTiO3_mp-5229.cif",
+      "cif_b": "Sr0.9La0.1TiO3_synthetic.cif",
+      "assertions": [
+        {
+          "assert": "cost",
+          "description": "Doped and undoped perovskites share topology; under the topology-only cost they must score identically (=0)",
+          "op": "le",
+          "value": 0.0
+        },
+        {
+          "assert": "unassigned_a_count",
+          "op": "le",
+          "value": 0
+        },
+        {
+          "assert": "unassigned_b_count",
+          "op": "le",
+          "value": 0
+        }
+      ],
+      "tags": [
+        "core",
+        "fractional"
+      ],
+      "optimizer": "v1",
+      "cost_function": "v1"
+    },
+    {
+      "id": "sr09la01tio3_vs_sr08la02tio3_ged",
+      "type": "ged",
+      "description": "Two fractional-doping levels of Sr1-xLaxTiO3: same topology, different x; under the topology-only cost both must score 0",
+      "graph_a": "Sr0.9La0.1TiO3_synthetic",
+      "graph_b": "Sr0.8La0.2TiO3_synthetic",
+      "cif_a": "Sr0.9La0.1TiO3_synthetic.cif",
+      "cif_b": "Sr0.8La0.2TiO3_synthetic.cif",
+      "assertions": [
+        {
+          "assert": "cost",
+          "description": "Different doping fractions, same topology: cost must be 0",
+          "op": "le",
+          "value": 0.0
+        },
+        {
+          "assert": "unassigned_a_count",
+          "op": "le",
+          "value": 0
+        },
+        {
+          "assert": "unassigned_b_count",
+          "op": "le",
+          "value": 0
+        }
+      ],
+      "tags": [
+        "core",
+        "fractional"
+      ],
+      "optimizer": "v1",
+      "cost_function": "v1"
+    },
+    {
       "id": "srtio3_vs_batio3_ged",
       "type": "ged",
       "description": "SrTiO3 vs BaTiO3 (both cubic Pm-3m perovskite): identical bond topology, cost should be ~0",
